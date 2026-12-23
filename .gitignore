@@ -1,0 +1,6 @@
+*.session
+*.session-journal
+dual_video_forwarder_state.json
+dual_video_forwarder_state.json.tmp
+__pycache__/
+*.pyc
