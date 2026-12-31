@@ -18,7 +18,7 @@ API_ID = int(os.getenv("API_ID", "39569901"))
 API_HASH = os.getenv("API_HASH", "694625ce4df4368aa5b036467aa6547b")
 SESSION_STRING = os.getenv(
     "SESSION_STRING",
-    "1BVtsOK0Bu29CJTt85JtP0qaRGTM1HPiAbuBgNhURfcgj4f-vQCQsRoevYJ_qr-fCPgYOfn4HVRoDDSiwIyHg_PdTfIrKq3sTl8EPv6w07xevcoy2VF7Q8fJiqQBOrarElDoBFgINMtDRkDoZIIV9rgdhLVL8a7sorUWoPEl6F3BgFVgjh9n_6Szh9YyJTWXaspubSZnwHU8pGqtRqqX6q_e-6_L7ZbW1_-FB-KbRgYLtnOdeGnofowzp51C0wEai3FOzslQBVmEfv4TXgEr_FBA61WzeLLJZ97Qc7rCQeY-Q5ScUdU6VIrVQHIsPp39z5nNQMhHgHBkkEdSR4hBxhUaG9aUFm84=",
+    "1BVtsOGcBux8Zz6KdFYl29s-02YnL3f88Jzprlg4xqNhr9YhUVpfYEfFMONQMmR7Qcz8qx4KYbE8ynRsTwrZoM3G86zr4cUk-afemVpo-kUYX9AZFPrcwRXS-M07fCUvUsvYHYLBI96RKiCWh_d4tCqkOHOHsarfXE_EyGmtswEnHpezNcrzWCpQOGyMjcyJgDoi-OxSIb_9Jd7sJkhbfgRi49-5C7poXShvdMXPHEFlqa3VcUmUu1FLfa0Nzm21SvYhip7dbFKc-QCfKvMtlJ6DDbVpSq1Jo_B6aG7eNNgTqndz3dXTMNdUzVmd4eUo5QmFmui1tzo6GmfUkn5uQC-fGQI5oT8U=",
 ).strip()
 
 # ALAG-ALAG SOURCES FOR MODE 1 AND MODE 2
@@ -58,6 +58,7 @@ MAX_MSG_DELAY = float(os.getenv("MAX_MSG_DELAY", "4.5"))
 STATE_FILE = os.getenv("STATE_FILE", "dual_video_forwarder_state.json")
 STATE_PREFIX = "DUAL_FWD_STATE_V8:"
 _state_lock = asyncio.Lock()
+_conn_lock = asyncio.Lock()
 
 
 def parse_chat_peer(peer):
@@ -81,6 +82,33 @@ def is_video_message(msg) -> bool:
     if msg.document and msg.document.mime_type and msg.document.mime_type.startswith("video/"):
         return True
     return False
+
+
+def format_target_label(peer_str: str, entity) -> str:
+    title = getattr(entity, "title", None)
+    if title:
+        return f"{title} ({peer_str})"
+    return str(peer_str)
+
+
+async def ensure_connected(client: TelegramClient):
+    async with _conn_lock:
+        if not client.is_connected():
+            await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("Session unauthorized hai; naya SESSION_STRING lagayein.")
+
+
+async def reconnect_client(client: TelegramClient):
+    async with _conn_lock:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        await asyncio.sleep(2)
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("Session unauthorized hai; naya SESSION_STRING lagayein.")
 
 
 def build_default_state(daily_keys: list[str], gap_keys: list[str]) -> dict:
@@ -188,6 +216,7 @@ def save_local_state(state: dict):
 
 async def load_remote_state(client: TelegramClient, daily_keys: list[str], gap_keys: list[str]) -> dict | None:
     try:
+        await ensure_connected(client)
         msgs = await client.get_messages("me", limit=30)
         for m in msgs:
             if m and m.message and m.message.startswith(STATE_PREFIX):
@@ -201,6 +230,7 @@ async def load_remote_state(client: TelegramClient, daily_keys: list[str], gap_k
 
 async def save_remote_state(client: TelegramClient, state: dict):
     try:
+        await ensure_connected(client)
         compact_state = {
             "daily_50": {
                 k: {
@@ -245,6 +275,7 @@ async def persist_state(client: TelegramClient, state: dict, sync_remote: bool =
 
 
 async def resolve_entity_safe(client: TelegramClient, peer_str: str, label: str):
+    await ensure_connected(client)
     parsed = parse_chat_peer(peer_str)
     try:
         return await client.get_entity(parsed)
@@ -267,6 +298,7 @@ async def resolve_entity_safe(client: TelegramClient, peer_str: str, label: str)
 
 
 async def fetch_source_videos(client: TelegramClient, source_entity, limit: int) -> list:
+    await ensure_connected(client)
     if limit and limit > 0:
         messages = await client.get_messages(source_entity, limit=limit)
         vids = [m for m in reversed(messages) if is_video_message(m)]
@@ -287,13 +319,18 @@ async def send_without_tag(
     source_entity,
     msg_id: int,
     cached_msg=None,
+    target_label: str = "",
 ):
+    await ensure_connected(client)
     msg = cached_msg if cached_msg is not None else await client.get_messages(source_entity, ids=msg_id)
     if not msg or (not msg.media and not msg.message):
         print(f"[Skip] Source me Msg ID {msg_id} khali ya unavailable hai.")
         return False
 
+    label = target_label or str(getattr(target_entity, "id", target_entity))
     refreshed = False
+    reconnected = False
+
     while True:
         try:
             if msg.media:
@@ -319,10 +356,18 @@ async def send_without_tag(
                 return False
         except FloodWaitError as fw:
             wait_time = int(fw.seconds) + 2
-            print(f"[FloodWait] {target_entity} par {wait_time}s wait kiya ja raha hai...")
+            print(f"[FloodWait] {label} par {wait_time}s wait kiya ja raha hai...")
             await asyncio.sleep(wait_time)
         except Exception as e:
-            print(f"[Error] {target_entity} ko msg {msg_id} bhejne me error: {e}")
+            err_msg = str(e)
+            print(f"[Error] {label} ko msg {msg_id} bhejne me error: {err_msg}")
+            if "disconnected" in err_msg.lower() and not reconnected:
+                reconnected = True
+                try:
+                    await reconnect_client(client)
+                    continue
+                except Exception as re_err:
+                    print(f"[Reconnect Error] {re_err}")
             return False
 
 
@@ -359,7 +404,7 @@ def select_sequential_block(
 async def daily_50_worker(
     client: TelegramClient,
     daily_source_entity,
-    daily_targets: list[tuple[str, object]],
+    daily_targets: list[tuple[str, object, str]],
     state: dict,
 ):
     if not daily_source_entity or not daily_targets:
@@ -368,10 +413,11 @@ async def daily_50_worker(
 
     while True:
         try:
+            await ensure_connected(client)
             async with _state_lock:
                 today = today_utc_str()
                 changed = False
-                for key, _ in daily_targets:
+                for key, _, _ in daily_targets:
                     ch_st = state["daily_50"][key]
                     if ch_st.get("date") != today:
                         ch_st["date"] = today
@@ -381,7 +427,7 @@ async def daily_50_worker(
                     await persist_state(client, state, sync_remote=True)
 
             all_reached_limit = True
-            for key, _ in daily_targets:
+            for key, _, _ in daily_targets:
                 async with _state_lock:
                     cur_cnt = int(state["daily_50"][key].get("count_today", 0) or 0)
                 if cur_cnt < DAILY_50_LIMIT:
@@ -397,7 +443,7 @@ async def daily_50_worker(
                 await asyncio.sleep(DAILY_50_POLL_SEC)
                 continue
 
-            for key, tgt_entity in daily_targets:
+            for key, tgt_entity, label in daily_targets:
                 async with _state_lock:
                     ch_st = state["daily_50"][key]
                     cur_count = int(ch_st.get("count_today", 0) or 0)
@@ -415,7 +461,7 @@ async def daily_50_worker(
                 sent_in_batch = 0
                 for msg in to_send:
                     ok = await send_without_tag(
-                        client, tgt_entity, daily_source_entity, msg.id, cached_msg=msg
+                        client, tgt_entity, daily_source_entity, msg.id, cached_msg=msg, target_label=label
                     )
                     if ok:
                         sent_in_batch += 1
@@ -434,6 +480,10 @@ async def daily_50_worker(
 
         except Exception as e:
             print(f"[Daily-50 Error] {e}")
+            try:
+                await reconnect_client(client)
+            except Exception:
+                pass
 
         await asyncio.sleep(DAILY_50_POLL_SEC)
 
@@ -441,7 +491,7 @@ async def daily_50_worker(
 async def gap_4h_worker(
     client: TelegramClient,
     gap_source_entity,
-    gap_targets: list[tuple[str, object]],
+    gap_targets: list[tuple[str, object, str]],
     state: dict,
 ):
     if not gap_source_entity or not gap_targets:
@@ -452,6 +502,7 @@ async def gap_4h_worker(
 
     while True:
         try:
+            await ensure_connected(client)
             now_ts = time.time()
             video_msgs = await fetch_source_videos(client, gap_source_entity, SCAN_BATCH_SIZE)
 
@@ -461,7 +512,7 @@ async def gap_4h_worker(
 
             did_send_any_batch = False
 
-            for group_idx, (key, tgt_entity) in enumerate(gap_targets):
+            for group_idx, (key, tgt_entity, label) in enumerate(gap_targets):
                 async with _state_lock:
                     ch_st = state["gap_4h"][key]
                     last_batch_ts = float(ch_st.get("last_batch_ts", 0.0) or 0.0)
@@ -483,7 +534,7 @@ async def gap_4h_worker(
                 )
 
                 if not selected_block:
-                    print(f"[4H-Seq Skip] {key}: Naye unseen videos nahi bache (ALLOW_WRAP_AROUND={ALLOW_WRAP_AROUND}).")
+                    print(f"[4H-Seq Skip] {label}: Naye unseen videos nahi bache (ALLOW_WRAP_AROUND={ALLOW_WRAP_AROUND}).")
                     continue
 
                 sent_ids_in_batch = []
@@ -491,7 +542,7 @@ async def gap_4h_worker(
 
                 for msg in selected_block:
                     ok = await send_without_tag(
-                        client, tgt_entity, gap_source_entity, msg.id, cached_msg=msg
+                        client, tgt_entity, gap_source_entity, msg.id, cached_msg=msg, target_label=label
                     )
                     if ok:
                         sent_any = True
@@ -499,7 +550,9 @@ async def gap_4h_worker(
                     await asyncio.sleep(random.uniform(MIN_MSG_DELAY, MAX_MSG_DELAY))
 
                 for same_mid in ALWAYS_SAME_MSG_IDS:
-                    ok = await send_without_tag(client, tgt_entity, gap_source_entity, same_mid)
+                    ok = await send_without_tag(
+                        client, tgt_entity, gap_source_entity, same_mid, target_label=label
+                    )
                     if ok:
                         sent_any = True
                     await asyncio.sleep(random.uniform(MIN_MSG_DELAY, MAX_MSG_DELAY))
@@ -526,6 +579,7 @@ async def gap_4h_worker(
                             )
                         ch_st["last_batch_ts"] = time.time()
                         await persist_state(client, state, sync_remote=False)
+                    print(f"[4H-Seq Done] {label} (Group {group_idx + 1}/{num_groups}) | Batch #{batch_num + 1}")
 
             if did_send_any_batch:
                 async with _state_lock:
@@ -533,6 +587,10 @@ async def gap_4h_worker(
 
         except Exception as e:
             print(f"[4H-Seq Error] {e}")
+            try:
+                await reconnect_client(client)
+            except Exception:
+                pass
 
         await asyncio.sleep(GAP_4H_POLL_SEC)
 
@@ -553,7 +611,7 @@ async def run_dual_forwarder():
         key = str(ch).strip()
         ent = await resolve_entity_safe(client, key, f"DAILY_50_CHANNEL {key}")
         if ent is not None:
-            daily_targets.append((key, ent))
+            daily_targets.append((key, ent, format_target_label(key, ent)))
 
     seen_gap = set()
     gap_targets = []
@@ -564,10 +622,10 @@ async def run_dual_forwarder():
         seen_gap.add(key)
         ent = await resolve_entity_safe(client, key, f"GAP_4H_CHANNEL {key}")
         if ent is not None:
-            gap_targets.append((key, ent))
+            gap_targets.append((key, ent, format_target_label(key, ent)))
 
-    daily_keys = [k for k, _ in daily_targets]
-    gap_keys = [k for k, _ in gap_targets]
+    daily_keys = [k for k, _, _ in daily_targets]
+    gap_keys = [k for k, _, _ in gap_targets]
 
     local_st = load_local_state(daily_keys, gap_keys)
     remote_st = await load_remote_state(client, daily_keys, gap_keys)
