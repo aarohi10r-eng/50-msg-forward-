@@ -21,11 +21,11 @@ SESSION_STRING = os.getenv(
     "1BVtsOGcBux8Zz6KdFYl29s-02YnL3f88Jzprlg4xqNhr9YhUVpfYEfFMONQMmR7Qcz8qx4KYbE8ynRsTwrZoM3G86zr4cUk-afemVpo-kUYX9AZFPrcwRXS-M07fCUvUsvYHYLBI96RKiCWh_d4tCqkOHOHsarfXE_EyGmtswEnHpezNcrzWCpQOGyMjcyJgDoi-OxSIb_9Jd7sJkhbfgRi49-5C7poXShvdMXPHEFlqa3VcUmUu1FLfa0Nzm21SvYhip7dbFKc-QCfKvMtlJ6DDbVpSq1Jo_B6aG7eNNgTqndz3dXTMNdUzVmd4eUo5QmFmui1tzo6GmfUkn5uQC-fGQI5oT8U=",
 ).strip()
 
-# ALAG-ALAG SOURCES FOR MODE 1 AND MODE 2
+# ALAG-ALAG SOURCES
 DAILY_50_SOURCE = os.getenv("DAILY_50_SOURCE", "-1004448221220")
-GAP_4H_SOURCE = os.getenv("GAP_6H_SOURCE", os.getenv("GAP_4H_SOURCE", "-1003925741167"))
+GAP_6H_SOURCE = os.getenv("GAP_6H_SOURCE", os.getenv("GAP_4H_SOURCE", "-1003925741167"))
 
-# BEHAVIOR 1: DAILY 50 videos (bina tag ke)
+# MODE 1: DAILY 50 videos (bina tag ke)
 DAILY_50_CHANNELS = [
     "-1003799991765",
 ]
@@ -33,8 +33,8 @@ DAILY_50_LIMIT = int(os.getenv("DAILY_50_LIMIT", "50"))
 DAILY_50_POLL_SEC = int(os.getenv("DAILY_50_POLL_SEC", "300"))
 DAILY_50_MSG_DELAY = float(os.getenv("DAILY_50_MSG_DELAY", "3.5"))
 
-# BEHAVIOR 2: 25 videos per block + unique groups rotation (duplicate ID hataya gaya)
-GAP_4H_CHANNELS = [
+# MODE 2: 25 videos per batch, 6-hour gap, NO REPEATS per group
+GAP_6H_CHANNELS = [
     "-1004393178481",
     "-1004485896730",
     "-1004487017859",
@@ -46,17 +46,19 @@ GAP_4H_CHANNELS = [
 ]
 BLOCK_SIZE = int(os.getenv("BLOCK_SIZE", "25"))
 ALWAYS_SAME_MSG_IDS = [1181, 1182]
-BATCH_GAP_SECONDS = int(os.getenv("BATCH_GAP_SECONDS", str(4 * 3600)))
-GAP_4H_POLL_SEC = int(os.getenv("GAP_6H_POLL_SEC", os.getenv("GAP_4H_POLL_SEC", "120")))
+# 6 GHANTE KA GAP (6 * 3600 = 21600 seconds)
+BATCH_GAP_SECONDS = int(os.getenv("BATCH_GAP_SECONDS", str(6 * 3600)))
+GAP_6H_POLL_SEC = int(os.getenv("GAP_6H_POLL_SEC", "180"))
+# False = 2000+ videos khatam hone par repeat nahi honge, sirf naye videos ka wait karega
 ALLOW_WRAP_AROUND = os.getenv("ALLOW_WRAP_AROUND", "false").lower() in ("1", "true", "yes")
 
-# 0 = poori history scan
+# 0 = poori history scan (naye videos apne-aap add ho jayenge)
 SCAN_BATCH_SIZE = int(os.getenv("SCAN_BATCH_SIZE", "0"))
 MIN_MSG_DELAY = float(os.getenv("MIN_MSG_DELAY", "2.5"))
 MAX_MSG_DELAY = float(os.getenv("MAX_MSG_DELAY", "4.5"))
 
 STATE_FILE = os.getenv("STATE_FILE", "dual_video_forwarder_state.json")
-STATE_PREFIX = "DUAL_FWD_STATE_V8:"
+STATE_PREFIX = "DUAL_FWD_STATE_V10:"
 _state_lock = asyncio.Lock()
 _conn_lock = asyncio.Lock()
 
@@ -114,24 +116,19 @@ async def reconnect_client(client: TelegramClient):
 def build_default_state(daily_keys: list[str], gap_keys: list[str]) -> dict:
     return {
         "daily_50": {
-            key: {
-                "date": today_utc_str(),
-                "count_today": 0,
-                "sent_msg_ids": [],
-            }
+            key: {"date": today_utc_str(), "count_today": 0, "sent_msg_ids": []}
             for key in daily_keys
         },
-        "gap_4h": {
+        "gap_6h": {
             key: {
                 "batches_sent": 0,
                 "sent_msg_ids": [],
                 "last_batch_ts": 0.0,
                 "last_sent_msg_id": 0,
+                "cursor_id": 0,
             }
             for key in gap_keys
         },
-        "gap_4h_global_cursor_id": 0,
-        "gap_4h_global_sent_ids": [],
     }
 
 
@@ -157,39 +154,33 @@ def normalize_state(raw_data: dict, daily_keys: list[str], gap_keys: list[str]) 
                 state["daily_50"][key] = {
                     "date": dt,
                     "count_today": cnt,
-                    "sent_msg_ids": sent_ids[-20000:],
+                    "sent_msg_ids": list(dict.fromkeys(sent_ids))[-20000:],
                 }
 
-    g4h = raw_data.get("gap_4h") or raw_data.get("gap_6h") or {}
-    max_id_seen = int(raw_data.get("gap_4h_global_cursor_id", 0) or 0)
-    global_sent = [
-        int(x) for x in raw_data.get("gap_4h_global_sent_ids", [])
-        if isinstance(x, int) or str(x).isdigit()
-    ]
-
-    if isinstance(g4h, dict):
+    g6h = raw_data.get("gap_6h") or raw_data.get("gap_4h") or {}
+    if isinstance(g6h, dict):
         for key in gap_keys:
-            entry = g4h.get(key)
+            entry = g6h.get(key)
             if isinstance(entry, dict):
                 sent_ids = [
                     int(x) for x in entry.get("sent_msg_ids", [])
                     if isinstance(x, int) or str(x).isdigit()
                 ]
+                sent_ids = list(dict.fromkeys(sent_ids))[-20000:]
                 last_ts = float(entry.get("last_batch_ts", entry.get("last_sent_ts", 0.0)) or 0.0)
                 last_mid = int(entry.get("last_sent_msg_id", 0) or 0)
+                cursor_id = int(entry.get("cursor_id", last_mid) or 0)
                 if sent_ids:
                     last_mid = max(last_mid, max(sent_ids))
-                max_id_seen = max(max_id_seen, last_mid)
-                global_sent.extend(sent_ids)
-                state["gap_4h"][key] = {
+                    cursor_id = max(cursor_id, last_mid)
+                state["gap_6h"][key] = {
                     "batches_sent": int(entry.get("batches_sent", entry.get("sent_count", 0)) or 0),
-                    "sent_msg_ids": sent_ids[-20000:],
+                    "sent_msg_ids": sent_ids,
                     "last_batch_ts": last_ts,
                     "last_sent_msg_id": last_mid,
+                    "cursor_id": cursor_id,
                 }
 
-    state["gap_4h_global_cursor_id"] = max_id_seen
-    state["gap_4h_global_sent_ids"] = list(dict.fromkeys(global_sent))[-30000:]
     return state
 
 
@@ -236,27 +227,25 @@ async def save_remote_state(client: TelegramClient, state: dict):
                 k: {
                     "date": v["date"],
                     "count_today": v["count_today"],
-                    "sent_msg_ids": v["sent_msg_ids"][-400:],
+                    "sent_msg_ids": v["sent_msg_ids"][-300:],
                 }
                 for k, v in state.get("daily_50", {}).items()
             },
-            "gap_4h": {
+            "gap_6h": {
                 k: {
                     "batches_sent": v["batches_sent"],
-                    "sent_msg_ids": v["sent_msg_ids"][-250:],
+                    "sent_msg_ids": v["sent_msg_ids"][-200:],
                     "last_batch_ts": v["last_batch_ts"],
                     "last_sent_msg_id": v.get("last_sent_msg_id", 0),
+                    "cursor_id": v.get("cursor_id", 0),
                 }
-                for k, v in state.get("gap_4h", {}).items()
+                for k, v in state.get("gap_6h", {}).items()
             },
-            "gap_4h_global_cursor_id": int(state.get("gap_4h_global_cursor_id", 0) or 0),
-            "gap_4h_global_sent_ids": state.get("gap_4h_global_sent_ids", [])[-1200:],
         }
         text = STATE_PREFIX + json.dumps(compact_state, separators=(",", ":"))
         if len(text) > 4000:
-            compact_state["gap_4h_global_sent_ids"] = compact_state["gap_4h_global_sent_ids"][-300:]
-            for k in compact_state["gap_4h"]:
-                compact_state["gap_4h"][k]["sent_msg_ids"] = compact_state["gap_4h"][k]["sent_msg_ids"][-50:]
+            for k in compact_state["gap_6h"]:
+                compact_state["gap_6h"][k]["sent_msg_ids"] = compact_state["gap_6h"][k]["sent_msg_ids"][-40:]
             text = STATE_PREFIX + json.dumps(compact_state, separators=(",", ":"))
 
         old_msgs = await client.get_messages("me", limit=20)
@@ -371,34 +360,45 @@ async def send_without_tag(
             return False
 
 
-def select_sequential_block(
+def select_group_block(
     video_msgs: list,
     sent_ids: set[int],
-    global_sent_ids: set[int],
     cursor_id: int,
+    group_idx: int,
+    num_groups: int,
     block_size: int,
     allow_wrap: bool,
 ) -> tuple[list, bool]:
+    """
+    Har group ke liye alag start offset banata hai taaki 2000+ videos me se
+    har group ko ek hi waqt par alag-alag video milein aur kabhi repeat na hon.
+    """
     if not video_msgs or block_size <= 0:
         return [], False
 
-    blocked = sent_ids | global_sent_ids
+    total = len(video_msgs)
+    # Pehli baar (jab cursor 0 ho) to har group alag offset se start karega
+    if cursor_id == 0 and num_groups > 1:
+        start_idx = (group_idx * block_size) % total
+        rotated = video_msgs[start_idx:] + video_msgs[:start_idx]
+        unseen = [m for m in rotated if m.id not in sent_ids]
+        if unseen:
+            return unseen[:block_size], False
 
-    after_cursor = [m for m in video_msgs if m.id > cursor_id and m.id not in blocked]
-    if len(after_cursor) >= block_size:
+    # Normal case: cursor ke aage ke naye unseen videos (is se naye uploaded videos turant pick honge)
+    after_cursor = [m for m in video_msgs if m.id > cursor_id and m.id not in sent_ids]
+    if after_cursor:
         return after_cursor[:block_size], False
 
-    before_cursor = [m for m in video_msgs if m.id <= cursor_id and m.id not in blocked]
-    combined = after_cursor + before_cursor
-    if combined:
-        return combined[:block_size], False
+    # Agar cursor ke piche koi bacha hua unseen video hai to use bhejo
+    before_cursor = [m for m in video_msgs if m.id <= cursor_id and m.id not in sent_ids]
+    if before_cursor:
+        return before_cursor[:block_size], False
 
     if not allow_wrap:
         return [], False
 
-    wrapped_after = [m for m in video_msgs if m.id > cursor_id]
-    wrapped_pool = wrapped_after if wrapped_after else video_msgs
-    return wrapped_pool[:block_size], True
+    return video_msgs[:block_size], True
 
 
 async def daily_50_worker(
@@ -459,6 +459,7 @@ async def daily_50_worker(
 
                 to_send = candidates[:remaining]
                 sent_in_batch = 0
+                reached_now = False
                 for msg in to_send:
                     ok = await send_without_tag(
                         client, tgt_entity, daily_source_entity, msg.id, cached_msg=msg, target_label=label
@@ -488,14 +489,14 @@ async def daily_50_worker(
         await asyncio.sleep(DAILY_50_POLL_SEC)
 
 
-async def gap_4h_worker(
+async def gap_6h_worker(
     client: TelegramClient,
     gap_source_entity,
     gap_targets: list[tuple[str, object, str]],
     state: dict,
 ):
     if not gap_source_entity or not gap_targets:
-        print("[4H-Seq] Source ya target channel/group available nahi hai.")
+        print("[6H-Seq] Source ya target channel/group available nahi hai.")
         return
 
     num_groups = len(gap_targets)
@@ -507,34 +508,37 @@ async def gap_4h_worker(
             video_msgs = await fetch_source_videos(client, gap_source_entity, SCAN_BATCH_SIZE)
 
             if not video_msgs and not ALWAYS_SAME_MSG_IDS:
-                await asyncio.sleep(GAP_4H_POLL_SEC)
+                await asyncio.sleep(GAP_6H_POLL_SEC)
                 continue
 
             did_send_any_batch = False
 
             for group_idx, (key, tgt_entity, label) in enumerate(gap_targets):
                 async with _state_lock:
-                    ch_st = state["gap_4h"][key]
+                    ch_st = state["gap_6h"][key]
                     last_batch_ts = float(ch_st.get("last_batch_ts", 0.0) or 0.0)
                     batch_num = int(ch_st.get("batches_sent", 0) or 0)
                     sent_set = set(ch_st.get("sent_msg_ids", []))
-                    global_sent_set = set(state.get("gap_4h_global_sent_ids", []))
-                    cursor_id = int(state.get("gap_4h_global_cursor_id", 0) or 0)
+                    cursor_id = int(ch_st.get("cursor_id", ch_st.get("last_sent_msg_id", 0)) or 0)
 
                 if last_batch_ts > 0 and (now_ts - last_batch_ts) < BATCH_GAP_SECONDS:
                     continue
 
-                selected_block, wrapped = select_sequential_block(
+                selected_block, wrapped = select_group_block(
                     video_msgs=video_msgs,
                     sent_ids=sent_set,
-                    global_sent_ids=global_sent_set,
                     cursor_id=cursor_id,
+                    group_idx=group_idx,
+                    num_groups=num_groups,
                     block_size=BLOCK_SIZE,
                     allow_wrap=ALLOW_WRAP_AROUND,
                 )
 
                 if not selected_block:
-                    print(f"[4H-Seq Skip] {label}: Naye unseen videos nahi bache (ALLOW_WRAP_AROUND={ALLOW_WRAP_AROUND}).")
+                    print(
+                        f"[6H-Seq Skip] {label}: Sab available videos ja chuke hain "
+                        f"(total_src={len(video_msgs)}, sent={len(sent_set)}). Naye video ka wait."
+                    )
                     continue
 
                 sent_ids_in_batch = []
@@ -560,39 +564,38 @@ async def gap_4h_worker(
                 if sent_any:
                     did_send_any_batch = True
                     async with _state_lock:
-                        ch_st = state["gap_4h"][key]
+                        ch_st = state["gap_6h"][key]
                         ch_st["batches_sent"] = int(ch_st.get("batches_sent", 0) or 0) + 1
-                        g_sent = state.setdefault("gap_4h_global_sent_ids", [])
-                        for mid in sent_ids_in_batch:
-                            if mid not in ch_st["sent_msg_ids"]:
-                                ch_st["sent_msg_ids"].append(mid)
-                            if mid not in g_sent:
-                                g_sent.append(mid)
+                        if wrapped:
+                            ch_st["sent_msg_ids"] = list(sent_ids_in_batch)
+                        else:
+                            for mid in sent_ids_in_batch:
+                                if mid not in ch_st["sent_msg_ids"]:
+                                    ch_st["sent_msg_ids"].append(mid)
                         ch_st["sent_msg_ids"] = ch_st["sent_msg_ids"][-20000:]
-                        state["gap_4h_global_sent_ids"] = g_sent[-30000:]
                         if sent_ids_in_batch:
                             max_batch_id = max(sent_ids_in_batch)
                             ch_st["last_sent_msg_id"] = max(int(ch_st.get("last_sent_msg_id", 0) or 0), max_batch_id)
-                            state["gap_4h_global_cursor_id"] = max(
-                                int(state.get("gap_4h_global_cursor_id", 0) or 0),
-                                max_batch_id,
-                            )
+                            ch_st["cursor_id"] = 0 if wrapped else max(int(ch_st.get("cursor_id", 0) or 0), max_batch_id)
                         ch_st["last_batch_ts"] = time.time()
                         await persist_state(client, state, sync_remote=False)
-                    print(f"[4H-Seq Done] {label} (Group {group_idx + 1}/{num_groups}) | Batch #{batch_num + 1}")
+                    print(
+                        f"[6H-Seq Done] {label} (Group {group_idx + 1}/{num_groups}) | "
+                        f"Batch #{batch_num + 1} | Total sent={len(state['gap_6h'][key]['sent_msg_ids'])}/{len(video_msgs)}"
+                    )
 
             if did_send_any_batch:
                 async with _state_lock:
                     await persist_state(client, state, sync_remote=True)
 
         except Exception as e:
-            print(f"[4H-Seq Error] {e}")
+            print(f"[6H-Seq Error] {e}")
             try:
                 await reconnect_client(client)
             except Exception:
                 pass
 
-        await asyncio.sleep(GAP_4H_POLL_SEC)
+        await asyncio.sleep(GAP_6H_POLL_SEC)
 
 
 async def run_dual_forwarder():
@@ -604,7 +607,7 @@ async def run_dual_forwarder():
     await client.get_dialogs()
 
     daily_source_entity = await resolve_entity_safe(client, DAILY_50_SOURCE, "DAILY_50_SOURCE")
-    gap_source_entity = await resolve_entity_safe(client, GAP_4H_SOURCE, "GAP_4H_SOURCE")
+    gap_source_entity = await resolve_entity_safe(client, GAP_6H_SOURCE, "GAP_6H_SOURCE")
 
     daily_targets = []
     for ch in DAILY_50_CHANNELS:
@@ -615,12 +618,12 @@ async def run_dual_forwarder():
 
     seen_gap = set()
     gap_targets = []
-    for ch in GAP_4H_CHANNELS:
+    for ch in GAP_6H_CHANNELS:
         key = str(ch).strip()
         if key in seen_gap:
             continue
         seen_gap.add(key)
-        ent = await resolve_entity_safe(client, key, f"GAP_4H_CHANNEL {key}")
+        ent = await resolve_entity_safe(client, key, f"GAP_6H_CHANNEL {key}")
         if ent is not None:
             gap_targets.append((key, ent, format_target_label(key, ent)))
 
@@ -632,30 +635,17 @@ async def run_dual_forwarder():
 
     if local_st is not None and remote_st is not None:
         state = local_st
-        merged_global = list(
-            dict.fromkeys(
-                remote_st.get("gap_4h_global_sent_ids", [])
-                + local_st.get("gap_4h_global_sent_ids", [])
-            )
-        )
         for k in gap_keys:
-            r_entry = remote_st["gap_4h"][k]
-            l_entry = local_st["gap_4h"][k]
-            merged_ids = list(
-                dict.fromkeys(r_entry.get("sent_msg_ids", []) + l_entry.get("sent_msg_ids", []))
-            )
-            merged_global.extend(merged_ids)
-            state["gap_4h"][k] = {
+            r_entry = remote_st["gap_6h"][k]
+            l_entry = local_st["gap_6h"][k]
+            merged_ids = list(dict.fromkeys(r_entry.get("sent_msg_ids", []) + l_entry.get("sent_msg_ids", [])))
+            state["gap_6h"][k] = {
                 "batches_sent": max(int(r_entry.get("batches_sent", 0) or 0), int(l_entry.get("batches_sent", 0) or 0)),
                 "sent_msg_ids": merged_ids[-20000:],
                 "last_batch_ts": max(float(r_entry.get("last_batch_ts", 0.0) or 0.0), float(l_entry.get("last_batch_ts", 0.0) or 0.0)),
                 "last_sent_msg_id": max(int(r_entry.get("last_sent_msg_id", 0) or 0), int(l_entry.get("last_sent_msg_id", 0) or 0)),
+                "cursor_id": max(int(r_entry.get("cursor_id", 0) or 0), int(l_entry.get("cursor_id", 0) or 0)),
             }
-        state["gap_4h_global_sent_ids"] = list(dict.fromkeys(merged_global))[-30000:]
-        state["gap_4h_global_cursor_id"] = max(
-            int(local_st.get("gap_4h_global_cursor_id", 0) or 0),
-            int(remote_st.get("gap_4h_global_cursor_id", 0) or 0),
-        )
     elif remote_st is not None:
         state = remote_st
     elif local_st is not None:
@@ -669,7 +659,7 @@ async def run_dual_forwarder():
     try:
         await asyncio.gather(
             daily_50_worker(client, daily_source_entity, daily_targets, state),
-            gap_4h_worker(client, gap_source_entity, gap_targets, state),
+            gap_6h_worker(client, gap_source_entity, gap_targets, state),
         )
     finally:
         await client.disconnect()
